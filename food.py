@@ -2,6 +2,7 @@ import os
 import re
 import io
 import html
+import json
 import asyncio
 import calendar
 import logging
@@ -23,6 +24,15 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 CHANNEL_ID = int(os.getenv("CHANNEL_ID", "0"))
+
+# 翌日の献立を通知する時刻（JST）。.env で変更できる
+NOTIFY_HOUR = int(os.getenv("NOTIFY_HOUR", "22"))
+NOTIFY_MINUTE = int(os.getenv("NOTIFY_MINUTE", "0"))
+
+# 好物（/favorite）の保存先
+FAVORITES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favorites.json")
+MAX_FAVORITES_PER_USER = 20
+MAX_FAVORITE_LENGTH = 30
 
 # 日本標準時 (UTC+9)
 JST = timezone(timedelta(hours=9))
@@ -816,6 +826,136 @@ def format_menu_embed(target_date, menu, url):
     return embed
 
 
+def _flatten(text):
+    """改行区切りの料理一覧を 1 行にまとめる"""
+    return "、".join(line for line in text.split("\n") if line)
+
+
+def format_menu_compact(menu):
+    """1 日分の献立を 1 食 1 行の短い形式にする（/week 用）"""
+    rows = []
+    for meal in ["朝食", "昼食", "夕食"]:
+        value = menu.get(meal)
+        if not value:
+            continue
+        if isinstance(value, dict):
+            parts = []
+            if value.get("イベント"):
+                parts.append(f"🎉{value['イベント']}")
+            a_text, b_text = value.get("A"), value.get("B")
+            if a_text and b_text:
+                parts.append(f"**A** {_flatten(a_text)}")
+                parts.append(f"**B** {_flatten(b_text)}")
+            elif a_text or b_text:
+                parts.append(_flatten(a_text or b_text))
+            if value.get("共通"):
+                parts.append(_flatten(value["共通"]))
+            text = " ／ ".join(parts)
+        else:
+            text = _flatten(value)
+        if text:
+            rows.append(f"{MEAL_EMOJI.get(meal, '🍴')} {text}")
+    return "\n".join(rows)
+
+
+def get_menus_for_range(start, days):
+    """start から days 日分の献立を ([(date, menu_dict), ...], url) で返す。
+    PDF が見つからない日は空の dict。1 日も PDF が見つからなければ HTTPError。"""
+    results = []
+    first_url = None
+    for offset in range(days):
+        d = start + timedelta(days=offset)
+        try:
+            menu, url = get_menu_for_date(d)
+        except requests.HTTPError:
+            menu, url = {}, None
+        first_url = first_url or url
+        results.append((d, menu))
+    if first_url is None:
+        raise requests.HTTPError(f"{start.year}年{start.month}月の献立 PDF が見つかりません。")
+    return results, first_url
+
+
+def format_week_embed(day_menus, url, today=None):
+    """複数日分の献立を 1 つの Embed にまとめる"""
+    if today is None:
+        today = datetime.now(JST).date()
+    first, last = day_menus[0][0], day_menus[-1][0]
+    embed = discord.Embed(
+        title=f"🗓️ {first.month}/{first.day}〜{last.month}/{last.day} の献立",
+        color=EMBED_COLOR,
+        url=url,
+    )
+    # Embed 全体は 6000 文字までなので、1 日あたりの長さを抑える
+    limit = min(1024, 5400 // max(len(day_menus), 1))
+    for d, menu in day_menus:
+        mark = "（今日）" if d == today else ""
+        value = format_menu_compact(menu) if menu else "―（掲載なし）"
+        if len(value) > limit:
+            value = value[: limit - 1] + "…"
+        embed.add_field(
+            name=f"{d.month}/{d.day}（{WEEKDAY_NAMES[d.weekday()]}）{mark}",
+            value=value,
+            inline=False,
+        )
+    embed.set_footer(text="1 日分を詳しく見るには /menu 日付")
+    return embed
+
+
+# ============================
+#  好物（/favorite）
+# ============================
+
+def load_favorites():
+    """好物の登録内容を {ユーザー ID(str): [キーワード, ...]} で返す"""
+    try:
+        with open(FAVORITES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        logger.warning("好物データの読み込みに失敗しました: %s", e)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(uid): [str(k) for k in kws] for uid, kws in data.items() if isinstance(kws, list)}
+
+
+def save_favorites(favorites):
+    """好物の登録内容を保存する（書き込み途中で落ちても壊れないよう、一時ファイル経由で置き換える）"""
+    tmp = FAVORITES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(favorites, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, FAVORITES_FILE)
+
+
+def find_favorite_hits(menu, favorites):
+    """献立に含まれる好物を {ユーザー ID: [(キーワード, 食事ラベル, 料理名), ...]} で返す。
+    同じキーワードは最初にヒットした料理だけを載せる。"""
+    lines = [(label, line, _normalize_for_search(line)) for label, line in _iter_menu_lines(menu)]
+    hits = {}
+    for uid, keywords in favorites.items():
+        for keyword in keywords:
+            needle = _normalize_for_search(keyword)
+            if not needle:
+                continue
+            for label, line, normalized in lines:
+                if needle in normalized:
+                    hits.setdefault(uid, []).append((keyword, label, line))
+                    break
+    return hits
+
+
+def format_favorite_notice(hits):
+    """好物のヒットをメンション付きのメッセージにする（2000 文字以内）"""
+    rows = ["🔔 **明日は好物が出ます！**"]
+    for uid, items in hits.items():
+        detail = "、".join(f"{keyword}（{label}: {line}）" for keyword, label, line in items)
+        rows.append(f"<@{uid}> {detail}")
+    text = "\n".join(rows)
+    return text if len(text) <= 2000 else text[:1999] + "…"
+
+
 # ============================
 #  Bot イベント / タスク
 # ============================
@@ -839,9 +979,9 @@ async def warm_menu_cache():
             logger.info("%d年%d月の献立の先読みをスキップ: %s", d.year, d.month, e)
 
 
-@tasks.loop(time=dtime(hour=22, minute=0, tzinfo=JST))
+@tasks.loop(time=dtime(hour=NOTIFY_HOUR, minute=NOTIFY_MINUTE, tzinfo=JST))
 async def daily_menu_notify():
-    """毎日 JST 22:00 に翌日の献立を通知"""
+    """毎日決まった時刻（既定は JST 22:00）に翌日の献立を通知"""
     channel = client.get_channel(CHANNEL_ID)
     if not channel:
         logger.error("チャンネル ID %s が見つかりません", CHANNEL_ID)
@@ -853,6 +993,10 @@ async def daily_menu_notify():
         embed = format_menu_embed(tomorrow, menu, url)
         await channel.send(embed=embed)
         logger.info("翌日 (%s) の献立を送信しました", tomorrow)
+        # 好物が出る人にメンションで知らせる
+        hits = find_favorite_hits(menu, load_favorites()) if menu else {}
+        if hits:
+            await channel.send(format_favorite_notice(hits))
     except requests.HTTPError as e:
         logger.warning("翌日 (%s) の献立 PDF が見つかりません: %s", tomorrow, e)
         await channel.send(f"⚠️ 献立 PDF の取得に失敗しました（{e}）\n掲載ページ: {MENU_PAGE_URL}")
@@ -921,13 +1065,16 @@ def parse_date_input(date_str, today=None):
 
 
 def resolve_search_month(month, today=None):
-    """検索対象の (年, 月) を決める。来月より先の月を指定したら去年の分とみなす"""
+    """検索対象の (年, 月) を決める。来月より先の月を指定したら去年の分とみなす（12 月の「1 月」は来年）"""
     if today is None:
         today = datetime.now(JST).date()
     if month is None:
         return today.year, today.month
     year = today.year
-    if month > today.month + 1:
+    if today.month == 12 and month == 1:
+        # 12 月に「1 月」と言えば来年の 1 月（来月）
+        year += 1
+    elif month > today.month + 1:
         year -= 1
     return year, month
 
@@ -1006,6 +1153,117 @@ async def cmd_search(
     except Exception as e:
         logger.exception("/search コマンドでエラー")
         await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
+
+
+@tree.command(name="week", description="1 週間分の献立をまとめて表示（省略で今日から）")
+@app_commands.describe(date_str="開始日 (例: 4/1, 明日, 2026/04/01)。省略すると今日から 7 日分。")
+async def cmd_week(interaction: discord.Interaction, date_str: str = None):
+    if date_str:
+        start = parse_date_input(date_str)
+        if start is None:
+            await interaction.response.send_message(
+                "⚠️ 日付形式が不正です。`4/1` `4-1` `4月1日` `明日` `2026/04/01` のように指定してください。",
+                ephemeral=True,
+            )
+            return
+    else:
+        start = datetime.now(JST).date()
+
+    await interaction.response.defer()
+    try:
+        day_menus, url = await asyncio.to_thread(get_menus_for_range, start, 7)
+        await interaction.followup.send(embed=format_week_embed(day_menus, url))
+    except requests.HTTPError:
+        await interaction.followup.send(
+            f"⚠️ {start.year}年{start.month}月の献立 PDF が見つかりません。\n掲載ページ: {MENU_PAGE_URL}"
+        )
+    except Exception as e:
+        logger.exception("/week コマンドでエラー")
+        await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
+
+
+favorite_group = app_commands.Group(name="favorite", description="好物を登録すると、前日の通知でメンションします")
+
+
+@favorite_group.command(name="add", description="好物を登録する（例: カレー）")
+@app_commands.describe(keyword="料理名の一部 (例: カレー, 唐揚げ)")
+async def cmd_favorite_add(interaction: discord.Interaction, keyword: app_commands.Range[str, 1, MAX_FAVORITE_LENGTH]):
+    keyword = keyword.strip()
+    if not _normalize_for_search(keyword):
+        await interaction.response.send_message("⚠️ キーワードを入力してください。", ephemeral=True)
+        return
+    favorites = load_favorites()
+    mine = favorites.setdefault(str(interaction.user.id), [])
+    if any(_normalize_for_search(k) == _normalize_for_search(keyword) for k in mine):
+        await interaction.response.send_message(f"⚠️ 「{keyword}」は既に登録されています。", ephemeral=True)
+        return
+    if len(mine) >= MAX_FAVORITES_PER_USER:
+        await interaction.response.send_message(
+            f"⚠️ 登録できるのは {MAX_FAVORITES_PER_USER} 個までです。`/favorite remove` で減らしてください。",
+            ephemeral=True,
+        )
+        return
+    mine.append(keyword)
+    try:
+        save_favorites(favorites)
+    except OSError as e:
+        logger.exception("好物データの保存に失敗")
+        await interaction.response.send_message(f"⚠️ 保存に失敗しました: {e}", ephemeral=True)
+        return
+    await interaction.response.send_message(
+        f"✅ 「{keyword}」を好物に登録しました。翌日の献立に出るときにメンションでお知らせします。",
+        ephemeral=True,
+    )
+
+
+@favorite_group.command(name="remove", description="好物の登録を解除する")
+@app_commands.describe(keyword="解除するキーワード")
+async def cmd_favorite_remove(interaction: discord.Interaction, keyword: str):
+    favorites = load_favorites()
+    uid = str(interaction.user.id)
+    mine = favorites.get(uid, [])
+    target = _normalize_for_search(keyword.strip())
+    remaining = [k for k in mine if _normalize_for_search(k) != target]
+    if len(remaining) == len(mine):
+        await interaction.response.send_message(f"⚠️ 「{keyword}」は登録されていません。", ephemeral=True)
+        return
+    if remaining:
+        favorites[uid] = remaining
+    else:
+        favorites.pop(uid, None)
+    try:
+        save_favorites(favorites)
+    except OSError as e:
+        logger.exception("好物データの保存に失敗")
+        await interaction.response.send_message(f"⚠️ 保存に失敗しました: {e}", ephemeral=True)
+        return
+    await interaction.response.send_message(f"🗑️ 「{keyword}」の登録を解除しました。", ephemeral=True)
+
+
+@cmd_favorite_remove.autocomplete("keyword")
+async def favorite_remove_autocomplete(interaction: discord.Interaction, current: str):
+    mine = load_favorites().get(str(interaction.user.id), [])
+    needle = _normalize_for_search(current)
+    return [
+        app_commands.Choice(name=k, value=k)
+        for k in mine if needle in _normalize_for_search(k)
+    ][:25]
+
+
+@favorite_group.command(name="list", description="登録している好物を表示する")
+async def cmd_favorite_list(interaction: discord.Interaction):
+    mine = load_favorites().get(str(interaction.user.id), [])
+    if not mine:
+        await interaction.response.send_message(
+            "📭 好物は登録されていません。`/favorite add カレー` のように登録してください。", ephemeral=True
+        )
+        return
+    await interaction.response.send_message(
+        "⭐ 登録している好物\n" + "\n".join(f"・{k}" for k in mine), ephemeral=True
+    )
+
+
+tree.add_command(favorite_group)
 
 
 def _debug_report(target):

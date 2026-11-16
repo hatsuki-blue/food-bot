@@ -12,3 +12,5 @@ env/
 .vscode/
 .idea/
 *.log
+favorites.json
+favorites.json.tmp
