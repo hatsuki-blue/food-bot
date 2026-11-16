@@ -5,6 +5,7 @@ import html
 import asyncio
 import calendar
 import logging
+import statistics
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
@@ -14,7 +15,7 @@ from discord import app_commands
 from discord.ext import tasks
 import pdfplumber
 import requests
-from datetime import datetime, timedelta, timezone, time as dtime
+from datetime import datetime, timedelta, timezone, date, time as dtime
 from dotenv import load_dotenv
 
 # ===== 設定 =====
@@ -30,6 +31,9 @@ JST = timezone(timedelta(hours=9))
 MENU_PAGE_URL = "https://www.kushiro-ct.ac.jp/2015/11/10/3512/"
 MENU_POST_ID = 3512
 WP_API_BASE = "https://www.kushiro-ct.ac.jp/wp-json/wp/v2"
+UPLOAD_BASE_URL = "https://www.kushiro-ct.ac.jp/wordpress/wp-content/uploads/2015/11/"
+
+HTTP_HEADERS = {"User-Agent": "food-bot/2.0 (Discord dormitory menu bot)"}
 
 # ログ設定
 logging.basicConfig(
@@ -38,9 +42,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger("food_bot")
 
+
 # Discord Bot 設定
+class FoodClient(discord.Client):
+    async def setup_hook(self):
+        # 再接続のたびに同期しないよう、起動時に 1 回だけ行う
+        await tree.sync()
+        logger.info("スラッシュコマンドを同期しました")
+
+
 intents = discord.Intents.default()
-client = discord.Client(intents=intents)
+client = FoodClient(intents=intents)
 tree = app_commands.CommandTree(client)
 
 
@@ -60,47 +72,39 @@ def build_pdf_url(target_date):
 
 
 def build_pdf_url_candidates(target_date):
-    """対象日の献立 PDF URL 候補を優先順で返す"""
+    """対象日の献立 PDF URL 候補を優先順で返す（ファイル名の推測。最後の手段）"""
     reiwa_year, month = get_reiwa_year_and_month(target_date)
     # 「R8年度」は年度表記なので 1〜3 月は前年の令和年になる
     fiscal_reiwa_year = reiwa_year - 1 if month <= 3 else reiwa_year
-    base_url = "https://www.kushiro-ct.ac.jp/wordpress/wp-content/uploads/2015/11/"
 
-    # ベースファイル名パターン（拡張子なし）
-    base_patterns = [
+    # これまでに実際に使われたファイル名のパターン
+    base_names = [
+        f"R{reiwa_year}.{month}_ryokondate",
+        f"R{reiwa_year}.{month}_ryoukondate",
+        f"R{reiwa_year}.{month}_ryoukonndate",
+        f"R{reiwa_year}.{month}_konndate",
+        f"kondate{month}gatu",
+        f"konndate{month}gatu",
+        f"kondate_{target_date.year}{month:02d}",
         f"寮務提出用R{fiscal_reiwa_year}年度{month}月__献立表-",
-        f"寮務提出用R{fiscal_reiwa_year}年度__献立表-",
         f"寮務提出用R{reiwa_year}年{month}月度__献立表-",
         f"寮務提出用R{reiwa_year}年{month}月度_献立表-",
+        f"令和{fiscal_reiwa_year}年度{month}月__献立表",
     ]
-
-    # 改訂版サフィックス（新しい改訂版を優先: -10, -9, ..., -2, なし）
-    revision_suffixes = [str(i) for i in range(10, 1, -1)] + [""]
+    # 改訂版サフィックス（新しい改訂版を優先: -3, -2, -1, なし）
+    suffixes = ["-3", "-2", "-1", ""]
 
     filenames = []
-    # 改訂版を優先的に試行（最新の改訂番号から）
-    for suffix in revision_suffixes:
-        for pattern in base_patterns:
-            if suffix:
-                filenames.append(f"{pattern}{suffix}.pdf")
-            else:
-                filenames.append(f"{pattern}.pdf")
-
-    # サフィックスなしのパターン
-    filenames.extend([
-        f"寮務提出用R{reiwa_year}年{month}月度献立表.pdf",
-        f"R{reiwa_year}.{month}_ryokondate.pdf",
-        f"kondate{month}gatu.pdf",
-        f"konndate{month}gatu.pdf",
-        f"kondate_{target_date.year}{month:02d}.pdf",
-    ])
+    for suffix in suffixes:
+        for name in base_names:
+            filenames.append(f"{name}{suffix}.pdf")
 
     urls = []
     for name in filenames:
         if re.search(r"[^\x00-\x7F]", name):
-            urls.append(base_url + quote(name))
+            urls.append(UPLOAD_BASE_URL + quote(name))
         else:
-            urls.append(base_url + name)
+            urls.append(UPLOAD_BASE_URL + name)
     return urls
 
 
@@ -161,7 +165,7 @@ def _cached_fetch(key, fetch):
 
 
 def _fetch_menu_page_links():
-    resp = requests.get(MENU_PAGE_URL, timeout=10)
+    resp = requests.get(MENU_PAGE_URL, headers=HTTP_HEADERS, timeout=10)
     resp.raise_for_status()
     resp.encoding = "utf-8"
     return parse_menu_page_links(resp.text)
@@ -185,6 +189,7 @@ def _fetch_post_pdf_attachments():
             "order": "desc",
             "_fields": "date,source_url",
         },
+        headers=HTTP_HEADERS,
         timeout=10,
     )
     resp.raise_for_status()
@@ -197,29 +202,59 @@ def _fetch_post_pdf_attachments():
 def find_pdf_urls_in_attachments(year, month):
     """掲載記事の添付 PDF のうち、指定月の献立の可能性があるものを新しい順に返す。
     ファイル名から月は判別できないため、アップロード日で絞り込み、中身の確認は呼び出し側に任せる。"""
-    from datetime import date
     attachments = _cached_fetch("添付 PDF 一覧", _fetch_post_pdf_attachments) or []
     first_day = date(year, month, 1)
     last_day = date(year, month, calendar.monthrange(year, month)[1])
     # 献立は前月末〜当月初旬に上がることが多い。改訂版は月中にも上がる
-    window_start = first_day - timedelta(days=62)
-    return [url for uploaded, url in attachments if window_start <= uploaded <= last_day]
+    window_start = first_day - timedelta(days=40)
+    return [
+        url for uploaded, url in attachments
+        if window_start <= uploaded <= last_day
+        and not re.search(r"だより|dayori|しおり|shiori|survey", url)
+    ]
+
+
+# 存在確認済み URL のキャッシュ {(year, month): (確認時刻, [url, ...])}
+# 見つからなかった結果も記録し、毎回数十件の HEAD を送らないようにする
+_existing_url_cache: dict[tuple[int, int], tuple[datetime, list[str]]] = {}
+_EXISTING_URL_TTL = timedelta(minutes=10)
+
+
+def _url_exists(url):
+    """HEAD リクエストで URL が存在するか確認"""
+    try:
+        resp = requests.head(url, headers=HTTP_HEADERS, timeout=5, allow_redirects=True)
+        return resp.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def _find_existing_pdf_urls(target_date):
+    """全候補に並列で HEAD を送り、存在する PDF URL を優先順で返す。"""
+    cache_key = (target_date.year, target_date.month)
+    cached = _existing_url_cache.get(cache_key)
+    if cached and datetime.now(JST) - cached[0] < _EXISTING_URL_TTL:
+        return cached[1]
+
+    candidates = build_pdf_url_candidates(target_date)
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        exists = list(executor.map(_url_exists, candidates))
+    urls = [url for url, ok in zip(candidates, exists) if ok]
+    _existing_url_cache[cache_key] = (datetime.now(JST), urls)
+    return urls
 
 
 def iter_pdf_url_candidates(year, month):
     """指定月の献立 PDF URL の候補を信頼度の高い順に重複なしで返す。
     1. 掲載ページのリンク  2. 掲載記事の添付 PDF  3. ファイル名の推測
     ジェネレータなので、前の候補で見つかれば後ろの取得処理は走らない。"""
-    from datetime import date
 
     def sources():
         url = find_pdf_url_on_page(year, month)
         if url:
             yield url
         yield from find_pdf_urls_in_attachments(year, month)
-        first_day = date(year, month, 1)
-        # HEAD が使えないサーバーへの対応として、見つからなければ全候補を GET で試す
-        yield from _find_existing_pdf_urls(first_day) or build_pdf_url_candidates(first_day)
+        yield from _find_existing_pdf_urls(date(year, month, 1))
 
     seen = set()
     for url in sources():
@@ -230,7 +265,7 @@ def iter_pdf_url_candidates(year, month):
 
 def download_pdf(url):
     """PDF をダウンロードして BytesIO で返す"""
-    resp = requests.get(url, timeout=15)
+    resp = requests.get(url, headers=HTTP_HEADERS, timeout=20)
     resp.raise_for_status()
     return io.BytesIO(resp.content)
 
@@ -238,359 +273,411 @@ def download_pdf(url):
 # ============================
 #  PDF パース
 # ============================
+#
+# 献立表は「列 = 日付、行 = 食事」の表。行は上から
+#   日付ヘッダー / 朝食 / 栄養価 / 昼食 / 栄養価 / 夕食 (A 行・B 行・AB共通 行) / 栄養価
+# の順に並ぶ。年度によってラベルの位置や行の分かれ方が変わるため、
+# 「栄養価の行」を区切りとしてブロックに分け、ブロック内のラベル文字 (朝/昼/夕) で食事を判定する。
+#
+# セル内の改行には Excel の自動折り返しと手入力の改行が混ざっている。
+# 自動折り返しの行はセルの右端までほぼ埋まるので、行の右側の余白（文字数換算）で区別する。
 
-def _find_date_column(header_row, month, day):
-    """ヘッダー行から対象日の列インデックスを返す"""
-    for j, cell in enumerate(header_row):
+# 夕食の A/B 欄（折り返し設定のセル）: 余白がこの文字数以下なら次の行に続いている。
+# 禁則処理で 1〜3 文字分の余白が残ることがあるため 4 文字分まで許容する。
+_WRAP_GAP_MAIN = 4.0
+# 朝食・昼食・共通欄（縮小表示のセル）: 行がセル幅いっぱいでも独立した料理のことが多いので、
+# 余白がほぼ無く、かつ続きと分かる手がかりがある場合だけ連結する。
+_WRAP_GAP_LIST = 1.5
+_LIST_CONTINUATION_TAIL = "との＆・"
+_KATAKANA_RE = re.compile(r"^[ァ-ヶー]")
+_LIST_STANDALONE_SHORT = {"ご飯", "牛乳", "納豆", "白桃", "黄桃", "春巻", "餃子", "焼売", "豚汁", "麦飯", "麺", "桃", "梨", "柿"}
+
+_DATE_RE = re.compile(r"(\d{1,2})\s*(?:月|/)\s*(\d{1,2})\s*日?")
+_AB_LABEL_RE = re.compile(r"^([AB])(?:\s+|$|(?=【))")  # "A" / "A 料理名" / "A【大雪】"
+_COMMON_LABEL = "AB共通メニュー"
+_EVENT_RE = re.compile(r"誕生日|お祝い|クリスマス|パーティ|イベント|祭")
+_NUTRITION_LABEL_RE = re.compile(r"^(栄養価|[AB]?ご飯[小中大])")
+_NUTRITION_TEXT_RE = re.compile(r"Ｅ\s*Ｐ\s*Ｆ\s*Ｃ|kcal")
+_NUMERIC_RE = re.compile(r"^[\d,.\s]+$")
+
+
+def _extract_cell(page, bbox):
+    """セルの行を [(テキスト, 右側余白の文字数), ...] で返す"""
+    if bbox is None:
+        return []
+    x0, top, x1, bottom = bbox
+    if x1 - x0 < 1 or bottom - top < 1:
+        return []
+    try:
+        lines = page.crop(bbox).extract_text_lines(return_chars=True)
+    except ValueError:
+        return []
+    cell = []
+    for line in lines:
+        text = line["text"].strip()
+        if not text:
+            continue
+        chars = [c for c in line["chars"] if c["text"].strip()]
+        char_w = statistics.median(c["width"] for c in chars) if chars else 0
+        gap = ((x1 - x0) - (line["x1"] - line["x0"])) / char_w if char_w > 0 else float("inf")
+        cell.append((text, gap))
+    return cell
+
+
+def extract_tables(page):
+    """ページ内の表を [table][row][col] = セル行リスト の形で返す"""
+    tables = []
+    for table in page.find_tables():
+        try:
+            table_page = page.crop(table.bbox)
+        except ValueError:
+            table_page = page
+        grid = []
+        for row in table.rows:
+            grid.append([_extract_cell(table_page, bbox) for bbox in row.cells])
+        if grid:
+            tables.append(grid)
+    return tables
+
+
+def _cell_text(cell):
+    return "\n".join(text for text, _ in cell)
+
+
+def _cell_lines(cell, wrap_gap):
+    """セルの行一覧を返す。右側余白が wrap_gap 文字以下の行は次の行と連結する。
+    縦書き（1 文字ずつの行）は 1 行にまとめる。"""
+    lines = []
+    pending = False
+    for text, gap in cell:
+        if pending and lines:
+            lines[-1] += text
+        else:
+            lines.append(text)
+        pending = gap <= wrap_gap
+    if len(lines) >= 2 and all(len(line) == 1 for line in lines):
+        lines = ["".join(lines)]
+    return lines
+
+
+def _is_list_fragment(prev, prev_gap, text):
+    """リスト欄で text が前の行 prev の折り返しの続きと見なせるか。
+    prev がセル幅いっぱいで、text が単独の料理名とは思えない短い断片の場合だけ True"""
+    if prev_gap > _WRAP_GAP_LIST:
+        return False
+    if len(text) <= 2 and text not in _LIST_STANDALONE_SHORT:
+        return True
+    # 「…トマトソー」+「スパスタ」のようにカタカナ語が途中で切れた場合
+    return prev.endswith("ー") and len(text) <= 4 and bool(_KATAKANA_RE.match(text))
+
+
+def _list_lines(cell):
+    """朝食・昼食・共通欄の行一覧。折り返しと分かる行だけ連結し、ラベル行を除く"""
+    lines = []
+    pending = False
+    prev_gap = float("inf")
+    for text, gap in cell:
+        if lines and (pending or _is_list_fragment(lines[-1], prev_gap, text)):
+            lines[-1] += text
+            pending = False
+            continue
+        lines.append(text)
+        prev_gap = gap
+        pending = gap <= _WRAP_GAP_LIST and text[-1] in _LIST_CONTINUATION_TAIL
+    if len(lines) >= 2 and all(len(line) == 1 for line in lines):
+        lines = ["".join(lines)]
+    return [line for line in map(_strip_label, lines) if line]
+
+
+def _strip_label(line):
+    """行頭の "A" / "B" / "AB共通メニュー" ラベルを取り除く"""
+    if line.startswith(_COMMON_LABEL):
+        return line[len(_COMMON_LABEL):].strip()
+    m = _AB_LABEL_RE.match(line)
+    if m:
+        return line[m.end():].strip()
+    return line.strip()
+
+
+def _join_dish(lines):
+    """A/B 欄の複数行を 1 つの料理名にまとめる（手入力の改行は空白区切り）"""
+    result = ""
+    for line in lines:
+        if not result:
+            result = line
+        elif result.endswith(("】", "）", ")")) or line.startswith("【"):
+            result += line
+        else:
+            result += " " + line
+    return result
+
+
+def _row_label(row):
+    return _cell_text(row[0]).replace("\n", "") if row and row[0] else ""
+
+
+def _is_header_row(row):
+    """日付ヘッダーの行か（データセルの半分以上が日付）"""
+    cells = [c for c in row[1:] if c]
+    if not cells:
+        return False
+    dated = sum(1 for c in cells if _DATE_RE.search(c[0][0]))
+    return dated >= max(1, (len(cells) + 1) // 2)
+
+
+def _is_nutrition_row(row):
+    """栄養価（E/P/F/C や数値のみ）の行か"""
+    label = _row_label(row)
+    if re.search(r"[朝昼夕]", label):
+        return False
+    if _NUTRITION_LABEL_RE.match(label):
+        return True
+    texts = [_cell_text(c) for c in row[1:] if c]
+    if not texts:
+        return False
+    nutrition = sum(1 for t in texts if _NUTRITION_TEXT_RE.search(t) or _NUMERIC_RE.match(t))
+    return nutrition >= max(1, (len(texts) + 1) // 2)
+
+
+def _date_columns(table):
+    """ヘッダー行から {列番号: (月, 日)} を返す"""
+    for row in table:
+        if _is_header_row(row):
+            columns = {}
+            for j, cell in enumerate(row):
+                if j == 0 or not cell:
+                    continue
+                m = _DATE_RE.search(cell[0][0])
+                if m:
+                    columns[j] = (int(m.group(1)), int(m.group(2)))
+            return columns
+    return {}
+
+
+def _meal_blocks(table):
+    """表を栄養価行・ヘッダー行で区切り、[(食事名, [行番号, ...]), ...] を返す"""
+    blocks = []
+    current = []
+
+    def flush():
+        if current:
+            labels = "".join(_row_label(table[i]) for i in current)
+            for ch, meal in (("朝", "朝食"), ("昼", "昼食"), ("夕", "夕食")):
+                if ch in labels:
+                    blocks.append((meal, list(current)))
+                    break
+        current.clear()
+
+    for i, row in enumerate(table):
+        if _is_header_row(row) or _is_nutrition_row(row):
+            flush()
+        else:
+            current.append(i)
+    flush()
+    return blocks
+
+
+def _dinner_row_roles(table, rows):
+    """夕食ブロックの各行が A 行 / B 行 / 共通 行のどれかを判定する"""
+    roles = []
+    for i in rows:
+        firsts = [c[0][0] for c in table[i][1:] if c]
+        role = None
+        if any(c.startswith(_COMMON_LABEL) for c in firsts):
+            role = "共通"
+        elif any(_AB_LABEL_RE.match(c) and c[0] == "B" for c in firsts):
+            role = "B"
+        elif any(_AB_LABEL_RE.match(c) and c[0] == "A" for c in firsts):
+            role = "A"
+        roles.append(role)
+    # ラベルの無い行は直前の行の続き（先頭なら A 行）
+    previous = "A"
+    for k, role in enumerate(roles):
+        if role is None:
+            roles[k] = previous
+        else:
+            previous = role
+    return roles
+
+
+def _parse_dinner(role_cells):
+    """夕食の各セルを (A食, B食, 共通, イベント名) に分類して返す
+    戻り値: dict{"A": str|None, "B": str|None, "共通": str|None, "イベント": str|None}
+    """
+    a_lines, b_lines, common, event = [], [], [], None
+    for role, cell in role_cells:
         if not cell:
             continue
-        # 「3月6日」や「3/6」のようなパターンから抽出。空白や改行も許容
-        m = re.search(r"(\d{1,2})\s*(?:月|/)\s*(\d{1,2})\s*日?", str(cell))
-        if m and int(m.group(1)) == month and int(m.group(2)) == day:
-            return j
-    return None
-
-
-def _find_meal_rows(table):
-    """各行のラベルから朝食・昼食・夕食の行インデックスを特定"""
-    meal_rows = {}
-    for i, row in enumerate(table):
-        if not row or not row[0]:
-            continue
-        label = str(row[0]).replace("\n", "")
-        if re.search(r"朝", label) and "朝食" not in meal_rows:
-            meal_rows["朝食"] = i
-        elif re.search(r"昼", label) and "昼食" not in meal_rows:
-            meal_rows["昼食"] = i
-        elif re.search(r"夕", label) and "夕食" not in meal_rows:
-            meal_rows["夕食"] = i
-    return meal_rows
-
-
-def _clean_menu_text(text):
-    """メニューテキストから不要な部分を除去"""
-    if not text:
-        return ""
-    lines = text.split("\n")
-    cleaned = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        # 単独の "A" や "B"、"AB共通メニュー" のみの行を除去
-        if re.match(r"^[AB]$", line):
-            continue
-        if line == "AB共通メニュー":
-            continue
-        # 行頭の "A " "B " プレフィックスを除去
-        line = re.sub(r"^[AB]\s+", "", line)
-        cleaned.append(line)
-    return "\n".join(cleaned)
-
-
-def _join_wrapped_lines(items):
-    """PDF セル内の折り返しで途中切れした行を結合する。
-    1 行が折り返し幅 (全角約 11 文字) 以上なら、次の行は続きとみなす。"""
-    joined = []
-    for item in items:
-        if joined and len(joined[-1]) >= 11 and not joined[-1].endswith(("】", "）", ")")):
-            joined[-1] += item
+        first = cell[0][0]
+        label = None
+        if first.startswith(_COMMON_LABEL):
+            label = "共通"
         else:
-            joined.append(item)
-    return joined
+            m = _AB_LABEL_RE.match(first)
+            if m:
+                label = m.group(1)
 
+        if label == "共通" or (label is None and role == "共通"):
+            common.extend(_list_lines(cell))
+            continue
 
-def _parse_dinner_ab(text):
-    """夕食のテキストを A食・B食・共通 に分類して返す
-    戻り値: dict{"A": str or None, "B": str or None, "共通": str or None}
-    """
-    if not text:
-        return {"A": None, "B": None, "共通": None}
-
-    lines = text.split("\n")
-    a_items = []
-    b_items = []
-    common_items = []
-    pre_items = []  # 最初のラベルより前の行（誕生日会などラベル無しの A 食用）
-    current = pre_items
-    seen_a = False
-    seen_b = False
-
-    for line in lines:
-        line = line.strip()
-        if not line:
+        lines = _cell_lines(cell, _WRAP_GAP_MAIN)
+        lines[0] = _strip_label(lines[0])
+        lines = [line for line in lines if line]
+        if not lines:
             continue
-        # "AB共通メニュー" ラベル
-        if line == "AB共通メニュー":
-            current = common_items
-            continue
-        # 単独の "A" → A食セクション開始
-        if re.match(r"^A$", line):
-            current = a_items
-            seen_a = True
-            continue
-        # 単独の "B" → B食セクション開始
-        if re.match(r"^B$", line):
-            current = b_items
-            seen_b = True
-            continue
-        # "A メニュー名" プレフィックス付き
-        m = re.match(r"^A\s+(.+)", line)
-        if m:
-            a_items.append(m.group(1))
-            current = a_items
-            seen_a = True
-            continue
-        # "B メニュー名" プレフィックス付き
-        m = re.match(r"^B\s+(.+)", line)
-        if m:
-            b_items.append(m.group(1))
-            current = b_items
-            seen_b = True
-            continue
-        current.append(line)
-
-    # ラベル無しで始まり B だけ後に出てくる場合は、その行群が A 食
-    if pre_items:
-        if seen_b and not seen_a:
-            a_items = pre_items + a_items
+        target = label or role
+        if label is None and role == "A" and _EVENT_RE.search(lines[0]) and event is None:
+            # 誕生日会などの特別メニュー: 1 行目がタイトル、残りは料理
+            event = lines[0]
+            common.extend(lines[1:])
+        elif event is not None:
+            # イベントの日は A/B の選択が無く、B 行の料理も全員共通
+            common.extend(lines)
+        elif target == "B":
+            b_lines.extend(lines)
         else:
-            common_items = pre_items + common_items
+            a_lines.extend(lines)
 
-    a_items = _join_wrapped_lines(a_items)
-    b_items = _join_wrapped_lines(b_items)
+    if event and not (a_lines or b_lines or common):
+        # 「お祝いプレート」のように 1 行だけの場合はそれ自体が料理名
+        a_lines, event = [event], None
 
     return {
-        "A": "\n".join(a_items) if a_items else None,
-        "B": "\n".join(b_items) if b_items else None,
-        "共通": "\n".join(common_items) if common_items else None,
+        "A": _join_dish(a_lines) if a_lines else None,
+        "B": _join_dish(b_lines) if b_lines else None,
+        "共通": "\n".join(common) if common else None,
+        "イベント": event,
     }
 
 
-def _is_nutrition_row(row, col_idx):
-    """栄養価データの行かどうか判定"""
-    for cell in row:
-        if cell and re.search(r"[ＥＰＦＣS]|kcal", str(cell)):
-            return True
-    return False
-
-
-def _parse_text(text, month, day):
-    """テキストから指定日のメニューをフォールバック抽出"""
-    # 対象日を含む行を探す。空白や「/」区切りも考慮
-    # 前後に数字が続く場合は除外（「4月1」が「4月10日」にマッチしないように）
-    day_pattern = re.compile(rf"(?<!\d){month}\s*(?:月|/)\s*{day}(?!\d)\s*日?")
-    if not day_pattern.search(text):
-        return None
-
-    menu = {}
-    meals = {"朝食": r"朝\s*食?", "昼食": r"昼\s*食?", "夕食": r"夕\s*食?"}
-    lines = text.split("\n")
-
-    for meal_name, pattern in meals.items():
-        collecting = False
-        parts = []
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if re.search(pattern, stripped):
-                collecting = True
-                # ラベル以降のテキストがあれば取得
-                after = re.split(pattern, stripped)[-1].strip()
-                if after:
-                    parts.append(after)
-                continue
-            if collecting:
-                # 別の食事ラベルや栄養情報が来たら終了
-                if any(re.search(p, stripped) for p in meals.values()):
-                    break
-                if re.search(r"栄養|kcal|ご飯", stripped):
-                    break
-                parts.append(stripped)
-        cleaned = _clean_menu_text("\n".join(parts))
-        if cleaned:
-            menu[meal_name] = cleaned
-
-    return menu
-
-
-def _parse_table(table, month, day):
-    """テーブルから指定日のメニューを検索
-    PDF は日付が列、食事が行のレイアウト"""
-    if not table or len(table) < 2:
-        return None
-
-    # ヘッダー行（Row 0）から対象日の列を特定
-    col_idx = _find_date_column(table[0], month, day)
-    if col_idx is None:
-        return None
-
-    # 各食事の行を特定
-    meal_rows = _find_meal_rows(table)
-    if not meal_rows:
-        return {}  # 日付列は見つかったが食事行なし
-
-    # 各食事の行インデックスの集合（他の食事の境界として使う）
-    all_meal_row_indices = set(meal_rows.values())
-
-    menu = {}
-    for meal_name, row_idx in meal_rows.items():
-        parts = []
-
-        # 夕食は「夕」ラベル行より前にAメニュー行がある場合がある
-        if meal_name == "夕食":
-            lunch_idx = meal_rows.get("昼食", 0)
-            for i in range(lunch_idx + 1, row_idx):
-                row = table[i]
-                if not row:
-                    continue
-                if _is_nutrition_row(row, col_idx):
-                    continue
-                if col_idx < len(row) and row[col_idx]:
-                    cell_text = str(row[col_idx]).strip()
-                    if cell_text and not re.match(r"^[AB]?$", cell_text):
-                        parts.append(cell_text)
-
-        cell = table[row_idx][col_idx] if col_idx < len(table[row_idx]) else None
-        if cell:
-            parts.append(str(cell))
-
-        # 朝食・昼食はメイン行に完全なメニューがあるため後続行不要
-        if meal_name != "夕食":
-            combined = "\n".join(parts)
-            cleaned = _clean_menu_text(combined)
-            if cleaned:
-                menu[meal_name] = cleaned
+def _resolve_date(year_hint, month_hint, month, day):
+    """ヘッダーの (月, 日) に、対象年月に最も近い年を補って date を返す"""
+    anchor = date(year_hint, month_hint, 1)
+    best = None
+    for year in (year_hint - 1, year_hint, year_hint + 1):
+        try:
+            d = date(year, month, day)
+        except ValueError:
             continue
+        if best is None or abs((d - anchor).days) < abs((best - anchor).days):
+            best = d
+    return best
 
-        # 夕食のみ後続行からデータを収集
-        for offset in range(1, 5):
-            next_idx = row_idx + offset
-            if next_idx >= len(table):
-                break
-            next_row = table[next_idx]
-            if not next_row:
+
+def _parse_table(table, year_hint, month_hint):
+    """表 1 つから {date: menu_dict} を返す"""
+    columns = _date_columns(table)
+    if not columns:
+        return {}
+    blocks = _meal_blocks(table)
+    menus = {}
+    for j, (month, day) in columns.items():
+        d = _resolve_date(year_hint, month_hint, month, day)
+        if d is None:
+            continue
+        menu = {}
+        for meal, rows in blocks:
+            if meal == "夕食":
+                roles = _dinner_row_roles(table, rows)
+                dinner = _parse_dinner([(role, table[i][j] if j < len(table[i]) else None) for role, i in zip(roles, rows)])
+                if any(dinner[k] for k in ("A", "B", "共通")):
+                    menu[meal] = dinner
+            else:
+                lines = []
+                for i in rows:
+                    if j < len(table[i]) and table[i][j]:
+                        lines.extend(_list_lines(table[i][j]))
+                if lines:
+                    menu[meal] = "\n".join(lines)
+        if menu:
+            menus[d] = menu
+    return menus
+
+
+def extract_menus(pdf_bytes, year_hint, month_hint):
+    """PDF に載っている全日分のメニューを {date: menu_dict} で返す。
+    year_hint/month_hint は PDF がどの月のものかの目安（年の補完に使う）。"""
+    menus = {}
+    with pdfplumber.open(pdf_bytes) as pdf:
+        for page in pdf.pages:
+            # 日付の並んだページだけ表を解析する（給食だより等の無関係な PDF を早めに除外）
+            text = page.extract_text() or ""
+            if len(_DATE_RE.findall(text)) < 2:
                 continue
-            # 栄養価の行や「ご飯」サイズ行はスキップ
-            first_cell = str(next_row[0]).replace("\n", "") if next_row[0] else ""
-            if re.search(r"栄養|ご飯", first_cell):
-                break
-            if _is_nutrition_row(next_row, col_idx):
-                continue
-            if col_idx < len(next_row) and next_row[col_idx]:
-                parts.append(str(next_row[col_idx]))
-
-        combined = "\n".join(parts)
-        # 夕食は A食/B食 を分類して格納
-        dinner_ab = _parse_dinner_ab(combined)
-        menu[meal_name] = dinner_ab
-
-    return menu  # {} なら日付列はあるがデータなし
+            for table in extract_tables(page):
+                menus.update(_parse_table(table, year_hint, month_hint))
+    return menus
 
 
 # ============================
 #  メニュー取得 & フォーマット
 # ============================
 
-# 解析済みメニューのキャッシュ {(url, year, month): {date: menu_dict}}
+# 解析済み PDF のキャッシュ {url: {date: menu_dict}}
 # 改訂版は別 URL (-2, -3, ...) で公開されるため、URL が同じなら中身も同じとみなす
-_month_menu_cache: dict[tuple[str, int, int], dict] = {}
-
-# 存在確認済み URL のキャッシュ {(year, month): (確認時刻, [url, ...])}
-_existing_url_cache: dict[tuple[int, int], tuple[datetime, list[str]]] = {}
-_EXISTING_URL_TTL = timedelta(minutes=10)
-
-
-def _url_exists(url):
-    """HEAD リクエストで URL が存在するか確認"""
-    try:
-        resp = requests.head(url, timeout=5, allow_redirects=True)
-        return resp.status_code == 200
-    except requests.RequestException:
-        return False
-
-
-def _find_existing_pdf_urls(target_date):
-    """全候補に並列で HEAD を送り、存在する PDF URL を優先順で返す。
-    改訂版の公開を拾えるよう、結果は一定時間だけキャッシュする。"""
-    cache_key = (target_date.year, target_date.month)
-    cached = _existing_url_cache.get(cache_key)
-    if cached and datetime.now(JST) - cached[0] < _EXISTING_URL_TTL:
-        return cached[1]
-
-    candidates = build_pdf_url_candidates(target_date)
-    with ThreadPoolExecutor(max_workers=16) as executor:
-        exists = list(executor.map(_url_exists, candidates))
-    urls = [url for url, ok in zip(candidates, exists) if ok]
-    if urls:
-        _existing_url_cache[cache_key] = (datetime.now(JST), urls)
-    return urls
-
-
-def extract_menus_for_month(pdf_bytes, year, month):
-    """PDF から指定月の全日分のメニューを {date: menu_dict} で返す。
-    PDF は 1 回だけ開き、全ページのテキスト抽出はテーブルで見つからない日がある場合のみ行う。"""
-    from datetime import date
-    menus = {}
-    with pdfplumber.open(pdf_bytes) as pdf:
-        # 別の月の PDF なら重いテーブル解析をせずに終了（1 ページ目に日付が並ぶ）
-        first_text = pdf.pages[0].extract_text() or "" if pdf.pages else ""
-        if not re.search(rf"(?<!\d){month}\s*(?:月|/)\s*\d", first_text):
-            return menus
-
-        tables = [t for page in pdf.pages for t in page.extract_tables()]
-        texts = None
-        for day in range(1, calendar.monthrange(year, month)[1] + 1):
-            menu = None
-            for table in tables:
-                menu = _parse_table(table, month, day)
-                if menu is not None:
-                    break
-            if menu is None:
-                if texts is None:
-                    texts = [page.extract_text() or "" for page in pdf.pages]
-                for text in texts:
-                    menu = _parse_text(text, month, day)
-                    if menu is not None:
-                        break
-            if menu:
-                menus[date(year, month, day)] = menu
-    return menus
+_pdf_cache: dict[str, dict[date, dict]] = {}
 
 
 def _get_menus_from_url(url, year, month):
-    """URL の PDF から指定月のメニューを取得（キャッシュ付き）"""
-    key = (url, year, month)
-    if key not in _month_menu_cache:
+    """URL の PDF に載っている全メニューを返す（キャッシュ付き）"""
+    if url not in _pdf_cache:
         pdf_bytes = download_pdf(url)
-        _month_menu_cache[key] = extract_menus_for_month(pdf_bytes, year, month)
-        logger.info("PDF を解析しました: %s (%d 日分)", url, len(_month_menu_cache[key]))
-    return _month_menu_cache[key]
+        _pdf_cache[url] = extract_menus(pdf_bytes, year, month)
+        logger.info("PDF を解析しました: %s (%d 日分)", url, len(_pdf_cache[url]))
+    return _pdf_cache[url]
 
 
-def get_menus_for_month(year, month):
-    """指定月の全メニューを ({date: menu_dict}, url) で返す"""
+def _resolve_month_pdf(year, month):
+    """指定月の献立が載っている PDF を探し、(PDF 全体のメニュー, url) を返す"""
     for url in iter_pdf_url_candidates(year, month):
         try:
-            menus = _get_menus_from_url(url, year, month)
+            all_menus = _get_menus_from_url(url, year, month)
         except requests.HTTPError:
             continue
         except Exception as e:
             # 添付 PDF には献立以外（給食だより等）も混ざるため、壊れた PDF は飛ばす
             logger.warning("PDF の解析に失敗したためスキップ: %s (%s)", url, e)
             continue
-        if menus:
-            return menus, url
-
+        if any((d.year, d.month) == (year, month) for d in all_menus):
+            return all_menus, url
     raise requests.HTTPError(f"{year}年{month}月の献立 PDF が見つかりません。")
+
+
+def get_menus_for_month(year, month):
+    """指定月の全メニューを ({date: menu_dict}, url) で返す"""
+    all_menus, url = _resolve_month_pdf(year, month)
+    menus = {d: m for d, m in all_menus.items() if (d.year, d.month) == (year, month)}
+    return menus, url
 
 
 def get_menu_for_date(target_date):
     """指定日のメニューを (menu_dict, url) で返す。
-    PDF に載っていない日は空の dict を返す。"""
-    menus, url = get_menus_for_month(target_date.year, target_date.month)
-    return menus.get(target_date, {}), url
+    PDF に載っていない日は空の dict を返す。月初・月末は隣の月の PDF にも載っていることがあるので、そちらも確認する。"""
+    found_url = None
+    try:
+        all_menus, found_url = _resolve_month_pdf(target_date.year, target_date.month)
+        if target_date in all_menus:
+            return all_menus[target_date], found_url
+    except requests.HTTPError:
+        pass
+
+    neighbors = []
+    if target_date.day >= 24:
+        neighbors.append((target_date.replace(day=1) + timedelta(days=32)).replace(day=1))
+    if target_date.day <= 7:
+        neighbors.append(target_date.replace(day=1) - timedelta(days=1))
+    for neighbor in neighbors:
+        try:
+            all_menus, url = _resolve_month_pdf(neighbor.year, neighbor.month)
+        except requests.HTTPError:
+            continue
+        if target_date in all_menus:
+            return all_menus[target_date], url
+
+    if found_url is None:
+        raise requests.HTTPError(f"{target_date.year}年{target_date.month}月の献立 PDF が見つかりません。")
+    return {}, found_url
 
 
 def _normalize_for_search(text):
@@ -631,28 +718,31 @@ def search_menus(menus, keyword):
     return hits
 
 
+WEEKDAY_NAMES = ["月", "火", "水", "木", "金", "土", "日"]
+MEAL_EMOJI = {"朝食": "🌅", "昼食": "☀️", "夕食": "🌙"}
+EMBED_COLOR = 0x00BFFF
+
+
 def format_search_embeds(keyword, year, month, hits, url):
     """検索結果を Discord Embed のリストに整形。
     Embed の上限 (フィールド 25 個・合計 6000 文字) を超える分は次の Embed に送る。"""
-    weekday_names = ["月", "火", "水", "木", "金", "土", "日"]
-    emoji_map = {"朝食": "🌅", "昼食": "☀️", "夕食": "🌙"}
     title = f"🔍 「{keyword}」の検索結果（{year}年{month}月）"
 
     if not hits:
-        embed = discord.Embed(title=title, color=0x00BFFF, url=url)
+        embed = discord.Embed(title=title, color=EMBED_COLOR, url=url)
         embed.description = "該当するメニューはありませんでした。"
         return [embed]
 
     # 日付ごとにまとめる
     by_date = {}
     for d, label, line in hits:
-        by_date.setdefault(d, []).append(f"{emoji_map.get(label[:2], '🍴')} {label}: {line}")
+        by_date.setdefault(d, []).append(f"{MEAL_EMOJI.get(label[:2], '🍴')} {label}: {line}")
 
     # (フィールド名, 値) の一覧を作る。値が 1024 文字を超える日は複数フィールドに分割
     today = datetime.now(JST).date()
     fields = []
     for d in sorted(by_date):
-        wd = weekday_names[d.weekday()]
+        wd = WEEKDAY_NAMES[d.weekday()]
         mark = "（今日）" if d == today else ""
         name = f"{d.month}/{d.day}（{wd}）{mark}"
         chunk = []
@@ -665,68 +755,63 @@ def format_search_embeds(keyword, year, month, hits, url):
         fields.append((name, "\n".join(chunk)))
 
     embed = discord.Embed(
-        title=title, color=0x00BFFF, url=url,
+        title=title, color=EMBED_COLOR, url=url,
         description=f"{len(by_date)} 日分ヒットしました。",
     )
     embeds = [embed]
     for name, value in fields:
         if len(embed.fields) >= 25 or len(embed) + len(name) + len(value) > 5800:
-            embed = discord.Embed(title=f"{title}（続き）", color=0x00BFFF, url=url)
+            embed = discord.Embed(title=f"{title}（続き）", color=EMBED_COLOR, url=url)
             embeds.append(embed)
         embed.add_field(name=name, value=value, inline=False)
     return embeds
 
 
+def format_dinner(dinner):
+    """夕食 dict を表示用テキストにする"""
+    parts = []
+    a_text = dinner.get("A")
+    b_text = dinner.get("B")
+    common_text = dinner.get("共通")
+    event = dinner.get("イベント")
+    if event:
+        parts.append(f"🎉 **{event}**")
+    if a_text and b_text:
+        parts.append(f"**【A食】**\n{a_text}")
+        parts.append(f"**【B食】**\n{b_text}")
+    elif a_text or b_text:
+        # A/B の選択が無い日（カレー・セットメニュー等）
+        parts.append(f"**【メイン】**\n{a_text or b_text}")
+    if common_text:
+        if a_text or b_text:
+            parts.append(f"**【共通】**\n{common_text}")
+        else:
+            parts.append(common_text)
+    return "\n".join(parts)
+
+
 def format_menu_embed(target_date, menu, url):
     """メニュー情報を Discord Embed に整形"""
-    weekday_names = ["月", "火", "水", "木", "金", "土", "日"]
-    wd = weekday_names[target_date.weekday()]
+    wd = WEEKDAY_NAMES[target_date.weekday()]
     title = f"🍽️ {target_date.year}年{target_date.month}月{target_date.day}日（{wd}）の献立"
 
-    embed = discord.Embed(title=title, color=0x00BFFF, url=url)
+    embed = discord.Embed(title=title, color=EMBED_COLOR, url=url)
 
     if not menu:
-        embed.description = "⚠️ この日のメニュー情報を取得できませんでした。"
+        embed.description = "⚠️ この日の献立は PDF に載っていません（閉寮日・未掲載の可能性があります）。"
         return embed
 
-    # テキストフォールバック結果
-    if "メニュー" in menu:
-        embed.description = menu["メニュー"]
-        return embed
-
-    # テーブル抽出結果
-    emoji_map = {"朝食": "🌅", "昼食": "☀️", "夕食": "🌙"}
     for meal in ["朝食", "昼食", "夕食"]:
         if meal not in menu:
             continue
-
-        # 夕食は A食/B食 の dict の場合がある
-        if meal == "夕食" and isinstance(menu[meal], dict):
-            ab = menu[meal]
-            parts = []
-            a_text = ab.get("A")
-            b_text = ab.get("B")
-            common_text = ab.get("共通")
-            if a_text and b_text:
-                parts.append(f"**【A食】**\n{a_text}")
-                parts.append(f"**【B食】**\n{b_text}")
-            elif a_text or b_text:
-                # A/B の選択が無い日（カレー等）は「メイン」として表示
-                parts.append(f"**【メイン】**\n{a_text or b_text}")
-            if common_text:
-                parts.append(f"**【共通】**\n{common_text}")
-            value = "\n".join(parts)
-            embed.add_field(
-                name=f"{emoji_map.get(meal, '🍴')} {meal}",
-                value=value or "情報なし",
-                inline=False,
-            )
-        else:
-            embed.add_field(
-                name=f"{emoji_map.get(meal, '🍴')} {meal}",
-                value=menu[meal] or "情報なし",
-                inline=False,
-            )
+        value = menu[meal]
+        if isinstance(value, dict):
+            value = format_dinner(value)
+        embed.add_field(
+            name=f"{MEAL_EMOJI.get(meal, '🍴')} {meal}",
+            value=(value or "情報なし")[:1024],
+            inline=False,
+        )
 
     return embed
 
@@ -737,11 +822,10 @@ def format_menu_embed(target_date, menu, url):
 
 @client.event
 async def on_ready():
-    await tree.sync()
-    logger.info("%s としてログインしました（スラッシュコマンド同期完了）", client.user)
+    logger.info("%s としてログインしました", client.user)
     if not daily_menu_notify.is_running():
         daily_menu_notify.start()
-    asyncio.create_task(warm_menu_cache())
+        asyncio.create_task(warm_menu_cache())
 
 
 async def warm_menu_cache():
@@ -770,81 +854,123 @@ async def daily_menu_notify():
         await channel.send(embed=embed)
         logger.info("翌日 (%s) の献立を送信しました", tomorrow)
     except requests.HTTPError as e:
-        await channel.send(f"⚠️ 献立 PDF の取得に失敗しました（{e}）")
+        logger.warning("翌日 (%s) の献立 PDF が見つかりません: %s", tomorrow, e)
+        await channel.send(f"⚠️ 献立 PDF の取得に失敗しました（{e}）\n掲載ページ: {MENU_PAGE_URL}")
     except Exception:
         logger.exception("献立通知でエラーが発生しました")
         await channel.send("⚠️ 献立の取得中にエラーが発生しました。")
+
+
+@daily_menu_notify.before_loop
+async def before_daily_menu_notify():
+    await client.wait_until_ready()
 
 
 # ============================
 #  日付パース
 # ============================
 
-def parse_date_input(date_str):
-    """日付文字列をパースする。MM/DD, MM-DD, YYYY-MM-DD 形式に対応。
-    MM/DD, MM-DD の場合は現在の年を自動補完する。
-    戻り値: date or None
-    """
-    today = datetime.now(JST).date()
-    # MM/DD or MM-DD
-    m = re.fullmatch(r"(\d{1,2})[/\-](\d{1,2})", date_str.strip())
-    if m:
+def _closest_year_date(month, day, today):
+    """月日だけの指定に、今日に最も近い年を補う（12 月に「1/5」と言えば来年 1 月）"""
+    best = None
+    for year in (today.year - 1, today.year, today.year + 1):
         try:
-            from datetime import date
-            return date(today.year, int(m.group(1)), int(m.group(2)))
-        except ValueError:
-            return None
-    # YYYY/MM/DD or YYYY-MM-DD
-    for fmt in ("%Y/%m/%d", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(date_str.strip(), fmt).date()
+            d = date(year, month, day)
         except ValueError:
             continue
+        if best is None or abs((d - today).days) < abs((best - today).days):
+            best = d
+    return best
+
+
+def parse_date_input(date_str, today=None):
+    """日付文字列をパースする。
+    対応形式: 今日/明日/明後日/昨日, DD, MM/DD, MM-DD, MM月DD日, YYYY/MM/DD, YYYY-MM-DD
+    月日だけの場合は今日に最も近い年を補完する。
+    戻り値: date or None
+    """
+    if today is None:
+        today = datetime.now(JST).date()
+    s = unicodedata.normalize("NFKC", date_str).strip()
+
+    relative = {"今日": 0, "きょう": 0, "明日": 1, "あした": 1, "明後日": 2, "あさって": 2, "昨日": -1, "きのう": -1}
+    if s in relative:
+        return today + timedelta(days=relative[s])
+
+    # DD or DD日（今月）
+    m = re.fullmatch(r"(\d{1,2})日?", s)
+    if m:
+        try:
+            return date(today.year, today.month, int(m.group(1)))
+        except ValueError:
+            return None
+
+    # MM/DD, MM-DD, MM月DD日
+    m = re.fullmatch(r"(\d{1,2})\s*[/\-月]\s*(\d{1,2})\s*日?", s)
+    if m:
+        return _closest_year_date(int(m.group(1)), int(m.group(2)), today)
+
+    # YYYY/MM/DD, YYYY-MM-DD, YYYY年MM月DD日
+    m = re.fullmatch(r"(\d{4})\s*[/\-年]\s*(\d{1,2})\s*[/\-月]\s*(\d{1,2})\s*日?", s)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
     return None
+
+
+def resolve_search_month(month, today=None):
+    """検索対象の (年, 月) を決める。来月より先の月を指定したら去年の分とみなす"""
+    if today is None:
+        today = datetime.now(JST).date()
+    if month is None:
+        return today.year, today.month
+    year = today.year
+    if month > today.month + 1:
+        year -= 1
+    return year, month
 
 
 # ============================
 #  スラッシュコマンド
 # ============================
 
-@tree.command(name="menu", description="指定日の献立を表示（省略で今日）")
-@app_commands.describe(date_str="日付 (例: 4/1, 4-1, 2026/04/01)。省略すると今日。")
-async def cmd_menu(interaction: discord.Interaction, date_str: str = None):
-    if date_str:
-        target = parse_date_input(date_str)
-        if target is None:
-            await interaction.response.send_message(
-                "⚠️ 日付形式が不正です。`4/1` `4-1` `2026/04/01` のように指定してください。", ephemeral=True
-            )
-            return
-    else:
-        target = datetime.now(JST).date()
-
+async def _send_menu(interaction, target):
+    """指定日の献立を取得して返信する（/menu, /tomorrow 共通）"""
     await interaction.response.defer()
     try:
         menu, url = await asyncio.to_thread(get_menu_for_date, target)
         embed = format_menu_embed(target, menu, url)
         await interaction.followup.send(embed=embed)
     except requests.HTTPError:
-        await interaction.followup.send(f"⚠️ 献立 PDF が見つかりません。\n掲載ページ: {MENU_PAGE_URL}")
+        await interaction.followup.send(
+            f"⚠️ {target.year}年{target.month}月の献立 PDF が見つかりません。\n掲載ページ: {MENU_PAGE_URL}"
+        )
     except Exception as e:
-        logger.exception("/menu コマンドでエラー")
+        logger.exception("献立コマンドでエラー")
         await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
+
+
+@tree.command(name="menu", description="指定日の献立を表示（省略で今日）")
+@app_commands.describe(date_str="日付 (例: 4/1, 4-1, 4月1日, 明日, 2026/04/01)。省略すると今日。")
+async def cmd_menu(interaction: discord.Interaction, date_str: str = None):
+    if date_str:
+        target = parse_date_input(date_str)
+        if target is None:
+            await interaction.response.send_message(
+                "⚠️ 日付形式が不正です。`4/1` `4-1` `4月1日` `明日` `2026/04/01` のように指定してください。",
+                ephemeral=True,
+            )
+            return
+    else:
+        target = datetime.now(JST).date()
+    await _send_menu(interaction, target)
 
 
 @tree.command(name="tomorrow", description="明日の献立を表示")
 async def cmd_tomorrow(interaction: discord.Interaction):
-    await interaction.response.defer()
-    tomorrow = datetime.now(JST).date() + timedelta(days=1)
-    try:
-        menu, url = await asyncio.to_thread(get_menu_for_date, tomorrow)
-        embed = format_menu_embed(tomorrow, menu, url)
-        await interaction.followup.send(embed=embed)
-    except requests.HTTPError:
-        await interaction.followup.send(f"⚠️ 献立 PDF が見つかりません。\n掲載ページ: {MENU_PAGE_URL}")
-    except Exception as e:
-        logger.exception("/tomorrow コマンドでエラー")
-        await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
+    await _send_menu(interaction, datetime.now(JST).date() + timedelta(days=1))
 
 
 @tree.command(name="search", description="キーワードで献立を検索（例: カレー）")
@@ -857,10 +983,7 @@ async def cmd_search(
     keyword: str,
     month: app_commands.Range[int, 1, 12] = None,
 ):
-    today = datetime.now(JST).date()
-    year = today.year
-    if month is None:
-        month = today.month
+    year, month = resolve_search_month(month)
 
     await interaction.response.defer()
     try:
@@ -885,7 +1008,43 @@ async def cmd_search(
         await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
 
 
-@tree.command(name="debug", description="PDF の生データを表示（デバッグ用）")
+def _debug_report(target):
+    """指定日を含む PDF の解析状況をテキストで返す（/debug 用、別スレッドで実行）"""
+    try:
+        _, url = _resolve_month_pdf(target.year, target.month)
+    except requests.HTTPError:
+        # 解析できる PDF が無い場合も生データを見られるよう、最有力候補を表示する
+        url = find_pdf_url_on_page(target.year, target.month) or build_pdf_url(target)
+
+    lines = [f"📄 PDF URL: {url}"]
+    try:
+        pdf_bytes = download_pdf(url)
+    except requests.HTTPError as e:
+        lines.append(f"⚠️ PDF の取得に失敗: {e}")
+        return "\n".join(lines)
+
+    with pdfplumber.open(pdf_bytes) as pdf:
+        for page_num, page in enumerate(pdf.pages, 1):
+            tables = extract_tables(page)
+            lines.append(f"**ページ {page_num}**: テーブル {len(tables)} 個")
+            for t_idx, table in enumerate(tables):
+                columns = _date_columns(table)
+                col = next((j for j, (m, d) in columns.items() if (m, d) == (target.month, target.day)), None)
+                blocks = _meal_blocks(table)
+                summary = ", ".join(f"{meal}={rows}" for meal, rows in blocks)
+                lines.append(f"テーブル {t_idx + 1}: {len(table)} 行, 日付列={list(columns.values())}, ブロック: {summary}")
+                if col is None:
+                    continue
+                body = []
+                for i, row in enumerate(table):
+                    cell = row[col] if col < len(row) else None
+                    text = " | ".join(f"{t}({gap:.1f})" for t, gap in cell) if cell else ""
+                    body.append(f"r{i:02d} [{_row_label(row)[:6]:6}] {text}")
+                lines.append("```\n" + "\n".join(body) + "\n```")
+    return "\n".join(lines)
+
+
+@tree.command(name="debug", description="PDF の解析状況を表示（デバッグ用）")
 @app_commands.describe(date_str="日付 (例: 4/6, 4-1, 2026/04/01)。省略すると今日。")
 async def cmd_debug(interaction: discord.Interaction, date_str: str = None):
     if date_str:
@@ -898,36 +1057,21 @@ async def cmd_debug(interaction: discord.Interaction, date_str: str = None):
 
     await interaction.response.defer()
     try:
-        _, url = await asyncio.to_thread(get_menus_for_month, target.year, target.month)
-    except requests.HTTPError:
-        # 解析できる PDF が無い場合も生データを見られるよう、最有力候補を表示する
-        url = await asyncio.to_thread(
-            lambda: find_pdf_url_on_page(target.year, target.month) or build_pdf_url(target)
-        )
-    msgs = [f"📄 PDF URL: {url}"]
-
-    try:
-        pdf_bytes = await asyncio.to_thread(download_pdf, url)
-    except requests.HTTPError as e:
-        await interaction.followup.send(f"⚠️ PDF の取得に失敗: {e}")
+        report = await asyncio.to_thread(_debug_report, target)
+    except Exception as e:
+        logger.exception("/debug コマンドでエラー")
+        await interaction.followup.send(f"⚠️ エラーが発生しました: {e}")
         return
 
-    with pdfplumber.open(pdf_bytes) as pdf:
-        for page_num, page in enumerate(pdf.pages, 1):
-            tables = page.extract_tables()
-            msg = f"**ページ {page_num}**: テーブル {len(tables)} 個検出\n"
-            for t_idx, table in enumerate(tables):
-                msg += f"```\nテーブル {t_idx + 1} ({len(table)} 行):\n"
-                for row in table[:5]:
-                    msg += str(row) + "\n"
-                if len(table) > 5:
-                    msg += f"... 他 {len(table) - 5} 行\n"
-                msg += "```\n"
-            if len(msg) > 1900:
-                msg = msg[:1900] + "\n... (切り詰め)"
-            msgs.append(msg)
-
-    await interaction.followup.send("\n".join(msgs[:3]))
+    # 2000 文字制限に合わせて分割して送る（コードブロックの途中で切れないよう行単位）
+    chunk = ""
+    for line in report.split("\n"):
+        if len(chunk) + len(line) + 1 > 1900:
+            await interaction.followup.send(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await interaction.followup.send(chunk)
 
 
 # ============================
@@ -938,4 +1082,5 @@ if __name__ == "__main__":
     if not TOKEN:
         logger.error("DISCORD_TOKEN が設定されていません。.env を確認してください。")
     else:
-        client.run(TOKEN)
+        # discord.py 側のログハンドラを無効にし、上の basicConfig に一本化する（二重出力防止）
+        client.run(TOKEN, log_handler=None)
