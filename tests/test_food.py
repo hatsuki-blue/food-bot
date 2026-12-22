@@ -87,3 +87,49 @@ def test_parse_date_input():
     assert food.parse_date_input("1/5", today) == date(2027, 1, 5)
     assert food.parse_date_input("2026/04/01", today) == date(2026, 4, 1)
     assert food.parse_date_input("abc", today) is None
+
+
+def _setup_month_cache(tmp_path, monkeypatch, page):
+    """page["url"] を掲載ページのリンクとみなし、PDF を取得した URL の一覧を返す"""
+    fetched = []
+
+    def fake_fetch(url, year, month):
+        fetched.append(url)
+        return {date(year, month, 1): {"朝食": url}}
+
+    monkeypatch.setattr(food, "MENU_CACHE_FILE", str(tmp_path / "menu_cache.json"))
+    monkeypatch.setattr(food, "_month_cache", None)
+    monkeypatch.setattr(food, "find_pdf_url_on_page", lambda y, m: page["url"])
+    monkeypatch.setattr(food, "iter_pdf_url_candidates", lambda y, m: iter([page["url"] or "guess.pdf"]))
+    monkeypatch.setattr(food, "_get_menus_from_url", fake_fetch)
+    return fetched
+
+
+def test_month_is_fetched_once_until_revised(tmp_path, monkeypatch):
+    page = {"url": "a.pdf"}
+    fetched = _setup_month_cache(tmp_path, monkeypatch, page)
+    expected = ({date(2026, 12, 1): {"朝食": "a.pdf"}}, "a.pdf")
+    assert food._resolve_month_pdf(2026, 12) == expected
+    food._month_cache = None  # 再起動してもファイルから読む
+    assert food._resolve_month_pdf(2026, 12) == expected
+    assert food._resolve_month_pdf(2026, 12, refresh=True) == expected
+    assert fetched == ["a.pdf"]
+    # 掲載ページに繋がらないときは保存分を使い続ける
+    page["url"] = None
+    assert food._resolve_month_pdf(2026, 12, refresh=True) == expected
+    # 改訂版は refresh のときだけ取りに行く
+    page["url"] = "a-1.pdf"
+    assert food._resolve_month_pdf(2026, 12) == expected
+    assert food._resolve_month_pdf(2026, 12, refresh=True)[1] == "a-1.pdf"
+    assert food._resolve_month_pdf(2026, 12)[1] == "a-1.pdf"
+    assert fetched == ["a.pdf", "a-1.pdf"]
+
+
+def test_month_cache_ignores_guesses_and_bad_files(tmp_path, monkeypatch):
+    page = {"url": None}
+    _setup_month_cache(tmp_path, monkeypatch, page)
+    assert food._resolve_month_pdf(2026, 12)[1] == "guess.pdf"
+    assert food._month_cache == {}  # 推測で見つけた PDF は確定扱いにしない
+    for content in ("{broken", "[]", '{"version": "old", "months": {}}'):
+        (tmp_path / "menu_cache.json").write_text(content, encoding="utf-8")
+        assert food._load_month_cache() == {}

@@ -2,11 +2,13 @@ import os
 import re
 import io
 import html
+import hashlib
 import json
 import asyncio
 import calendar
 import logging
 import statistics
+import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
@@ -33,6 +35,10 @@ NOTIFY_MINUTE = int(os.getenv("NOTIFY_MINUTE", "0"))
 FAVORITES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favorites.json")
 MAX_FAVORITES_PER_USER = 20
 MAX_FAVORITE_LENGTH = 30
+
+# 取得済みの月の献立の保存先（同じ月を何度も取得・解析しないため）
+MENU_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "menu_cache.json")
+MAX_CACHED_MONTHS = 12
 
 # 日本標準時 (UTC+9)
 JST = timezone(timedelta(hours=9))
@@ -61,8 +67,9 @@ class FoodClient(discord.Client):
         logger.info("スラッシュコマンドを同期しました")
 
 
-intents = discord.Intents.default()
-client = FoodClient(intents=intents)
+# スラッシュコマンドとチャンネル送信しか使わないので、ギルド情報以外のイベントは受け取らない
+intents = discord.Intents(guilds=True)
+client = FoodClient(intents=intents, max_messages=None)
 tree = app_commands.CommandTree(client)
 
 
@@ -334,17 +341,34 @@ def _extract_cell(page, bbox):
     return cell
 
 
+def _crop_or_self(page, bbox):
+    """bbox で切り出す。範囲外などで切り出せない場合は元のページを返す"""
+    try:
+        return page.crop(bbox)
+    except ValueError:
+        return page
+
+
 def extract_tables(page):
     """ページ内の表を [table][row][col] = セル行リスト の形で返す"""
     tables = []
-    for table in page.find_tables():
-        try:
-            table_page = page.crop(table.bbox)
-        except ValueError:
-            table_page = page
+    found = page.find_tables()
+    if not found:
+        return tables
+    # crop は毎回ページ内の全オブジェクトを走査するので、文字だけに絞り、さらに行単位で切り出しておく
+    chars_page = page.filter(lambda obj: obj.get("object_type") == "char")
+    for table in found:
+        table_page = _crop_or_self(chars_page, table.bbox)
         grid = []
         for row in table.rows:
-            grid.append([_extract_cell(table_page, bbox) for bbox in row.cells])
+            boxes = [bbox for bbox in row.cells if bbox]
+            row_page = table_page
+            if boxes:
+                row_page = _crop_or_self(table_page, (
+                    min(b[0] for b in boxes), min(b[1] for b in boxes),
+                    max(b[2] for b in boxes), max(b[3] for b in boxes),
+                ))
+            grid.append([_extract_cell(row_page, bbox) for bbox in row.cells])
         if grid:
             tables.append(grid)
     return tables
@@ -629,6 +653,59 @@ def extract_menus(pdf_bytes, year_hint, month_hint):
 _pdf_cache: dict[str, dict[date, dict]] = {}
 
 
+# 取得済みの月の献立 {(year, month): (url, {date: menu_dict})}。ファイルにも保存し、再起動後も使う
+_month_cache: dict[tuple[int, int], tuple[str, dict[date, dict]]] | None = None
+# コマンドと先読みが別スレッドで同時に取得・保存しないようにする
+_month_cache_lock = threading.Lock()
+
+
+def _parser_version():
+    """food.py の内容から決まる値。解析コードを更新したら保存済みの献立を使わず取得し直すために使う"""
+    with open(os.path.abspath(__file__), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+# 起動時のコードの値を使う（稼働中に food.py を書き換えても、古いコードの結果に新しい値を付けない）
+_PARSER_VERSION = _parser_version()
+
+
+def _load_month_cache():
+    """保存済みの月ごとの献立を読み込む（使えない場合は空の dict）"""
+    try:
+        with open(MENU_CACHE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if data["version"] != _PARSER_VERSION:
+            return {}
+        months = {}
+        for key, entry in data["months"].items():
+            year, month = map(int, key.split("-"))
+            menus = {date.fromisoformat(d): menu for d, menu in entry["menus"].items()}
+            months[(year, month)] = (entry["url"], menus)
+        return months
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        logger.warning("献立キャッシュを読み込めないため取得し直します: %s", e)
+        return {}
+
+
+def _save_month_cache(months):
+    data = {
+        "version": _PARSER_VERSION,
+        "months": {
+            f"{year}-{month}": {"url": url, "menus": {d.isoformat(): menu for d, menu in menus.items()}}
+            for (year, month), (url, menus) in months.items()
+        },
+    }
+    tmp = MENU_CACHE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, MENU_CACHE_FILE)
+    except OSError as e:
+        logger.warning("献立キャッシュの保存に失敗しました: %s", e)
+
+
 def _get_menus_from_url(url, year, month):
     """URL の PDF に載っている全メニューを返す（キャッシュ付き）"""
     if url not in _pdf_cache:
@@ -638,7 +715,39 @@ def _get_menus_from_url(url, year, month):
     return _pdf_cache[url]
 
 
-def _resolve_month_pdf(year, month):
+def _resolve_month_pdf(year, month, refresh=False):
+    """指定月の (PDF 全体のメニュー, url) を返す。取得済みの月は通信せず保存した内容を返す。
+    refresh=True なら掲載ページを確認し、改訂版（別 URL）に差し替わっていれば取得し直す。"""
+    global _month_cache
+    key = (year, month)
+    if not refresh and _month_cache and key in _month_cache:
+        url, menus = _month_cache[key]
+        return menus, url
+
+    with _month_cache_lock:
+        if _month_cache is None:
+            _month_cache = _load_month_cache()
+        cached = _month_cache.get(key)
+        if cached and (not refresh or find_pdf_url_on_page(year, month) in (None, cached[0])):
+            return cached[1], cached[0]
+        try:
+            menus, url = _fetch_month_pdf(year, month)
+        except requests.HTTPError:
+            if cached:
+                return cached[1], cached[0]
+            raise
+        # 掲載ページで確認できたものだけ確定扱いにする（推測で見つけた PDF は別の月のものの可能性がある）
+        if url == find_pdf_url_on_page(year, month):
+            months = {k: v for k, v in _month_cache.items() if k != key}
+            months[key] = (url, menus)
+            _month_cache = dict(list(months.items())[-MAX_CACHED_MONTHS:])
+            _save_month_cache(_month_cache)
+        elif cached:
+            return cached[1], cached[0]
+        return menus, url
+
+
+def _fetch_month_pdf(year, month):
     """指定月の献立が載っている PDF を探し、(PDF 全体のメニュー, url) を返す"""
     for url in iter_pdf_url_candidates(year, month):
         try:
@@ -974,7 +1083,7 @@ async def warm_menu_cache():
     next_month = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
     for d in (today, next_month):
         try:
-            await asyncio.to_thread(get_menus_for_month, d.year, d.month)
+            await asyncio.to_thread(_resolve_month_pdf, d.year, d.month, refresh=True)
         except Exception as e:
             logger.info("%d年%d月の献立の先読みをスキップ: %s", d.year, d.month, e)
 
@@ -988,6 +1097,11 @@ async def daily_menu_notify():
         return
 
     tomorrow = datetime.now(JST).date() + timedelta(days=1)
+    try:
+        # 改訂版が出ていないか、1 日 1 回ここで確認する
+        await asyncio.to_thread(_resolve_month_pdf, tomorrow.year, tomorrow.month, refresh=True)
+    except Exception as e:
+        logger.warning("献立の更新確認に失敗しました: %s", e)
     try:
         menu, url = await asyncio.to_thread(get_menu_for_date, tomorrow)
         embed = format_menu_embed(tomorrow, menu, url)
