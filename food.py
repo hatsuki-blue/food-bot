@@ -36,6 +36,9 @@ FAVORITES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favor
 MAX_FAVORITES_PER_USER = 20
 MAX_FAVORITE_LENGTH = 30
 
+# 通知の停止状態（/stop, /resume）の保存先
+PAUSE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pause.json")
+
 # 取得済みの月の献立の保存先（同じ月を何度も取得・解析しないため）
 MENU_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "menu_cache.json")
 MAX_CACHED_MONTHS = 12
@@ -1066,6 +1069,71 @@ def format_favorite_notice(hits):
 
 
 # ============================
+#  通知の停止 / 再開（/stop, /resume）
+# ============================
+
+def load_pause(today):
+    """通知の停止状態を (停止中か, 再開日 or None) で返す。再開日を迎えていれば停止中とみなさない"""
+    try:
+        with open(PAUSE_FILE, encoding="utf-8") as f:
+            resume_on = json.load(f)["resume_on"]
+        if resume_on is not None:
+            resume_on = date.fromisoformat(resume_on)
+    except FileNotFoundError:
+        return False, None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logger.warning("停止状態を読み込めないため、停止していないものとして扱います: %s", e)
+        return False, None
+    if resume_on is not None and resume_on <= today:
+        return False, None
+    return True, resume_on
+
+
+def save_pause(resume_on):
+    """通知を停止中にする（resume_on=None なら /resume するまで無期限）"""
+    tmp = PAUSE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"resume_on": resume_on.isoformat() if resume_on else None}, f)
+    os.replace(tmp, PAUSE_FILE)
+
+
+def clear_pause():
+    """通知の停止を解除する"""
+    try:
+        os.remove(PAUSE_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def _format_day(d):
+    return f"{d.month}/{d.day}（{WEEKDAY_NAMES[d.weekday()]}）"
+
+
+def format_next_notify(now, resume_on=None):
+    """次に通知する日時と、そのとき届く献立の日付を文章にする"""
+    day = now.date()
+    if now.time() >= dtime(NOTIFY_HOUR, NOTIFY_MINUTE):
+        day += timedelta(days=1)
+    if resume_on:
+        day = max(day, resume_on)
+    menu_day = day + timedelta(days=1)
+    return f"{_format_day(day)} {NOTIFY_HOUR}:{NOTIFY_MINUTE:02d}（{_format_day(menu_day)}の献立）"
+
+
+def suggest_resume_dates(current, today):
+    """再開日の候補を最大 25 件（Discord の上限）返す。未入力なら明日から順に、入力中ならそれで始まる日付を返す"""
+    typed = unicodedata.normalize("NFKC", current).strip()
+    exact = parse_date_input(typed, today) if typed else None
+    days = [exact] if exact and exact > today else []
+    prefix = typed.replace("月", "/").replace("-", "/").rstrip("日")
+    for offset in range(1, 366):
+        d = today + timedelta(days=offset)
+        if d not in days and f"{d.month}/{d.day}".startswith(prefix):
+            days.append(d)
+    return days[:25]
+
+
+# ============================
 #  Bot イベント / タスク
 # ============================
 
@@ -1102,6 +1170,11 @@ async def daily_menu_notify():
         await asyncio.to_thread(_resolve_month_pdf, tomorrow.year, tomorrow.month, refresh=True)
     except Exception as e:
         logger.warning("献立の更新確認に失敗しました: %s", e)
+    # 停止中もコマンドは使えるので、上の更新確認は続けて送信だけを止める
+    paused, resume_on = load_pause(datetime.now(JST).date())
+    if paused:
+        logger.info("通知は停止中のため送信しません（再開日: %s）", resume_on or "未定")
+        return
     try:
         menu, url = await asyncio.to_thread(get_menu_for_date, tomorrow)
         embed = format_menu_embed(tomorrow, menu, url)
@@ -1378,6 +1451,73 @@ async def cmd_favorite_list(interaction: discord.Interaction):
 
 
 tree.add_command(favorite_group)
+
+
+@tree.command(name="stop", description="毎日の献立通知を停止する（再開日を選べます）")
+@app_commands.describe(resume_date="通知を再開する日 (例: 1/8, 2027/01/08)。省略すると /resume するまで停止。")
+@app_commands.guild_only()
+async def cmd_stop(interaction: discord.Interaction, resume_date: str = None):
+    now = datetime.now(JST)
+    resume_on = None
+    if resume_date:
+        resume_on = parse_date_input(resume_date, now.date())
+        if resume_on is None:
+            await interaction.response.send_message(
+                "⚠️ 日付形式が不正です。候補から選ぶか、`1/8` `1月8日` `2027/01/08` のように指定してください。",
+                ephemeral=True,
+            )
+            return
+        if resume_on <= now.date():
+            await interaction.response.send_message(
+                f"⚠️ 再開日（{resume_on:%Y/%m/%d}）は明日以降の日付を指定してください。すぐに再開するには `/resume` を使ってください。",
+                ephemeral=True,
+            )
+            return
+    try:
+        save_pause(resume_on)
+    except OSError as e:
+        logger.exception("停止状態の保存に失敗")
+        await interaction.response.send_message(f"⚠️ 保存に失敗しました: {e}", ephemeral=True)
+        return
+    logger.info("通知を停止しました（再開日: %s）", resume_on or "未定")
+    if resume_on:
+        text = (
+            f"⏸️ 毎日の献立通知を停止しました。\n再開日: **{resume_on.year}/{_format_day(resume_on)}**\n"
+            f"再開後の最初の通知: {format_next_notify(now, resume_on)}\n"
+            "すぐに再開するには `/resume`、再開日を変えるにはもう一度 `/stop` を使ってください。"
+        )
+    else:
+        text = "⏸️ 毎日の献立通知を停止しました。\n再開日: **未定**（`/resume` で再開するまで停止します）"
+    await interaction.response.send_message(text)
+
+
+@cmd_stop.autocomplete("resume_date")
+async def stop_resume_date_autocomplete(interaction: discord.Interaction, current: str):
+    today = datetime.now(JST).date()
+    return [
+        app_commands.Choice(name=f"{_format_day(d)} {(d - today).days}日後", value=f"{d:%Y/%m/%d}")
+        for d in suggest_resume_dates(current, today)
+    ]
+
+
+@tree.command(name="resume", description="停止中の献立通知を今すぐ再開する")
+@app_commands.guild_only()
+async def cmd_resume(interaction: discord.Interaction):
+    now = datetime.now(JST)
+    paused, _ = load_pause(now.date())
+    if not paused:
+        await interaction.response.send_message(
+            f"ℹ️ 通知は停止していません。次の通知: {format_next_notify(now)}", ephemeral=True
+        )
+        return
+    try:
+        clear_pause()
+    except OSError as e:
+        logger.exception("停止状態の解除に失敗")
+        await interaction.response.send_message(f"⚠️ 再開に失敗しました: {e}", ephemeral=True)
+        return
+    logger.info("通知を再開しました")
+    await interaction.response.send_message(f"▶️ 毎日の献立通知を再開しました。\n次の通知: {format_next_notify(now)}")
 
 
 def _debug_report(target):

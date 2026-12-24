@@ -1,7 +1,9 @@
 """food.py のうち、ネットワークや Discord に触らない部分のテスト"""
+import asyncio
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -133,3 +135,95 @@ def test_month_cache_ignores_guesses_and_bad_files(tmp_path, monkeypatch):
     for content in ("{broken", "[]", '{"version": "old", "months": {}}'):
         (tmp_path / "menu_cache.json").write_text(content, encoding="utf-8")
         assert food._load_month_cache() == {}
+
+
+def test_pause_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(food, "PAUSE_FILE", str(tmp_path / "pause.json"))
+    today = date(2026, 12, 25)
+    assert food.load_pause(today) == (False, None)
+    food.save_pause(None)
+    assert food.load_pause(date(2030, 1, 1)) == (True, None)
+    food.save_pause(date(2027, 1, 8))
+    assert food.load_pause(date(2027, 1, 7)) == (True, date(2027, 1, 8))
+    assert food.load_pause(date(2027, 1, 8)) == (False, None)  # 再開日になったら自動で再開
+    food.save_pause(None)
+    food.clear_pause()
+    food.clear_pause()
+    assert food.load_pause(today) == (False, None)
+    for content in ("{broken", "[]", "{}", '{"resume_on": "x"}', '{"resume_on": 1}'):
+        (tmp_path / "pause.json").write_text(content, encoding="utf-8")
+        assert food.load_pause(today) == (False, None)
+
+
+def test_format_next_notify(monkeypatch):
+    monkeypatch.setattr(food, "NOTIFY_HOUR", 22)
+    monkeypatch.setattr(food, "NOTIFY_MINUTE", 0)
+    before = datetime(2026, 12, 25, 21, 59, tzinfo=food.JST)
+    after = datetime(2026, 12, 25, 22, 0, tzinfo=food.JST)
+    assert food.format_next_notify(before) == "12/25（金） 22:00（12/26（土）の献立）"
+    assert food.format_next_notify(after) == "12/26（土） 22:00（12/27（日）の献立）"
+    assert food.format_next_notify(after, date(2027, 1, 8)) == "1/8（金） 22:00（1/9（土）の献立）"
+
+
+def test_suggest_resume_dates():
+    today = date(2026, 12, 25)
+    days = food.suggest_resume_dates("", today)
+    assert len(days) == 25 and days[0] == date(2026, 12, 26)
+    assert food.suggest_resume_dates("1/8", today) == [date(2027, 1, 8)]
+    assert food.suggest_resume_dates("1月", today)[:2] == [date(2027, 1, 1), date(2027, 1, 2)]
+    assert food.suggest_resume_dates("2027/04/01", today) == [date(2027, 4, 1)]
+    assert food.suggest_resume_dates("12/24", today) == [date(2027, 12, 24)]
+    assert food.suggest_resume_dates("abc", today) == []
+
+
+def _run_command(command, *args):
+    """コマンドを呼び、(返信の本文, 本人だけに見える返信か) を返す"""
+    sent = []
+
+    async def send_message(text, ephemeral=False):
+        sent.append((text, ephemeral))
+
+    interaction = SimpleNamespace(response=SimpleNamespace(send_message=send_message))
+    asyncio.run(command.callback(interaction, *args))
+    assert len(sent) == 1
+    return sent[0]
+
+
+def test_stop_and_resume_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr(food, "PAUSE_FILE", str(tmp_path / "pause.json"))
+    today = datetime.now(food.JST).date()
+    resume_on = date.fromordinal(today.toordinal() + 14)
+
+    for bad in ("abc", "今日", "2020/01/01"):
+        assert _run_command(food.cmd_stop, bad)[1] is True
+        assert food.load_pause(today) == (False, None)
+
+    text, ephemeral = _run_command(food.cmd_stop, f"{resume_on:%Y/%m/%d}")
+    assert f"{resume_on.month}/{resume_on.day}" in text and not ephemeral
+    assert food.load_pause(today) == (True, resume_on)
+    assert "未定" in _run_command(food.cmd_stop)[0]
+    assert food.load_pause(today) == (True, None)
+
+    assert "再開しました" in _run_command(food.cmd_resume)[0]
+    assert food.load_pause(today) == (False, None)
+    assert "停止していません" in _run_command(food.cmd_resume)[0]
+
+
+def test_daily_notify_is_skipped_while_paused(tmp_path, monkeypatch):
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append(kwargs)
+
+    monkeypatch.setattr(food, "PAUSE_FILE", str(tmp_path / "pause.json"))
+    monkeypatch.setattr(food, "FAVORITES_FILE", str(tmp_path / "favorites.json"))
+    monkeypatch.setattr(food.client, "get_channel", lambda _: SimpleNamespace(send=send))
+    monkeypatch.setattr(food, "_resolve_month_pdf", lambda *a, **k: ({}, "a.pdf"))
+    monkeypatch.setattr(food, "get_menu_for_date", lambda d: (MENU, "https://example.com/a.pdf"))
+
+    food.save_pause(None)
+    asyncio.run(food.daily_menu_notify.coro())
+    assert sent == []
+    food.save_pause(datetime.now(food.JST).date())  # 今日が再開日
+    asyncio.run(food.daily_menu_notify.coro())
+    assert len(sent) == 1
